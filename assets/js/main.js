@@ -43,7 +43,6 @@
       const bg = cs.backgroundImage;
       if (!bg || bg === "none") return;
 
-      // background-image: url("..."), url(...)
       const re = /url\((['"]?)(.*?)\1\)/g;
       let m;
       while ((m = re.exec(bg))) {
@@ -96,29 +95,55 @@
     });
   }
 
-  async function preloadAll({ startVideo, endVideo }) {
-    // заставим браузер активнее грузить
-    try {
-      if (startVideo) startVideo.preload = "auto";
-      if (endVideo) endVideo.preload = "auto";
-    } catch {}
-
-    // важное: .load() полезно, если preload был другой
-    try {
-      startVideo?.load?.();
-      endVideo?.load?.();
-    } catch {}
-
-    await Promise.all([
-      waitDomImages(),
-      waitBgImages(),
-      waitVideoReady(startVideo),
-      waitVideoReady(endVideo),
-    ]);
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((res) => setTimeout(res, ms))]);
   }
 
   // ------------------------------------------------------------
-  // Твой код (почти без изменений) — просто запускается позже
+  // ВАЖНО: критический прелоад только для START
+  // endVideo грузим в фоне и гарантируем готовность к свопу
+  // ------------------------------------------------------------
+  async function preloadCritical({ startVideo }) {
+    try {
+      if (startVideo) startVideo.preload = "auto";
+    } catch {}
+
+    try {
+      startVideo?.load?.();
+    } catch {}
+
+    // Не держим прелоадер вечность — на мобилках видео может тупить
+    // но даже если таймаут сработал, дальше мы всё равно гарантируем своп.
+    await withTimeout(
+      Promise.all([waitDomImages(), waitBgImages(), waitVideoReady(startVideo)]),
+      7000, // потолок прелоадера (можешь поставить 5000-8000)
+    );
+  }
+
+  function startBackgroundEndLoad(endVideo) {
+    if (!endVideo) return Promise.resolve(false);
+
+    try {
+      // лучше не "none" — пусть грузит, но уже после прелоадера
+      endVideo.preload = "auto";
+    } catch {}
+
+    try {
+      endVideo.load?.();
+    } catch {}
+
+    return waitVideoReady(endVideo)
+      .then(() => true)
+      .catch(() => false);
+  }
+
+  function isVideoReady(v) {
+    // HAVE_CURRENT_DATA (2) — есть текущий кадр => можно показывать без чёрного
+    return !!v && v.readyState >= 2;
+  }
+
+  // ------------------------------------------------------------
+  // Твой код (почти без изменений)
   // ------------------------------------------------------------
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -190,37 +215,6 @@
     return () => cancelAnimationFrame(rafId);
   }
 
-  async function warmUpVideo(video) {
-    try {
-      video.preload = "auto";
-      video.muted = true;
-      video.playsInline = true;
-      video.load();
-
-      await new Promise((res) => {
-        if (video.readyState >= 2) return res();
-        video.addEventListener("loadeddata", res, { once: true });
-      });
-
-      await video.play();
-
-      const stop = () => {
-        try {
-          video.pause();
-          video.currentTime = 0;
-        } catch {}
-      };
-
-      if ("requestVideoFrameCallback" in video) {
-        video.requestVideoFrameCallback(() => stop());
-      } else {
-        setTimeout(stop, 0);
-      }
-    } catch {
-      // muted autoplay может быть запрещен — ок
-    }
-  }
-
   function startStonesAfterSwap(stonesWrap, stones, totalStonesMs = 1200) {
     stonesWrap.classList.remove("svg-on");
     stones.forEach((s) => s.classList.remove("is-in"));
@@ -267,9 +261,8 @@
       return;
     }
 
-    // 1) ПРЕДЗАГРУЗКА
-    // (включая фоновые картинки)
-    await preloadAll({ startVideo, endVideo });
+    // 1) ПРЕЛОАД ТОЛЬКО КРИТИЧНОГО (start + картинки/фоны)
+    await preloadCritical({ startVideo });
 
     // 2) скрываем прелоадер и только потом запускаем
     hidePreloader(preloader);
@@ -290,20 +283,73 @@
     // scramble layer
     const { finalText, scrambleSpan } = setupStableScrambleLayer(colorEl);
 
+    // 4) начинаем грузить endVideo в фоне сразу после старта UI
+    const endReadyPromise = startBackgroundEndLoad(endVideo);
+
     // ---------- timeline ----------
     async function run() {
+      // Чтобы не пропустить ended (на всякий), повесим listener заранее
+      let swapped = false;
+
+      const doSwap = async () => {
+        if (swapped) return;
+        swapped = true;
+
+        // гарантируем готовность endVideo:
+        // если не готово — замораживаем последний кадр start и ждём
+        if (!isVideoReady(endVideo)) {
+          try {
+            startVideo.pause();
+          } catch {}
+          await endReadyPromise;
+        }
+
+        if (!isVideoReady(endVideo)) {
+          // крайний фолбэк: если endVideo вообще не загрузилось
+          // (битый файл/сеть). Не делаем черный экран — просто зациклим start.
+          try {
+            startVideo.loop = true;
+            await startVideo.play();
+          } catch {}
+          return;
+        }
+
+        // мгновенный своп
+        startVideo.style.transition = "opacity 1ms linear";
+        endVideo.style.transition = "opacity 1ms linear";
+
+        startVideo.style.opacity = "0";
+        endVideo.style.opacity = "1";
+
+        // иногда на iOS полезно выставить currentTime только если это разрешено
+        try {
+          endVideo.currentTime = 0;
+        } catch {}
+
+        try {
+          await endVideo.play();
+        } catch {}
+
+        // Камни только после появления второго видео
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() =>
+            startStonesAfterSwap(stonesWrap, stones, 1400),
+          );
+        });
+      };
+
+      startVideo.addEventListener("ended", doSwap, { once: true });
+
       // стартуем первое видео
       try {
         await startVideo.play();
       } catch {}
 
-      // прогрев второго видео во время первого
-      warmUpVideo(endVideo);
-
-      // ждём длительность первого
+      // получаем длительность первого
       const duration = await new Promise((res) => {
         if (Number.isFinite(startVideo.duration) && startVideo.duration > 0)
           return res(startVideo.duration);
+
         startVideo.addEventListener(
           "loadedmetadata",
           () => res(startVideo.duration || 5),
@@ -318,38 +364,24 @@
         keepSpaces: true,
       });
 
+      // Когда свопаем — фиксируем текст
       startVideo.addEventListener(
         "ended",
-        async () => {
+        () => {
           try {
             stopScramble();
           } catch {}
           scrambleSpan.textContent = finalText;
-
-          // мгновенный своп
-          startVideo.style.transition = "opacity 1ms linear";
-          endVideo.style.transition = "opacity 1ms linear";
-
-          startVideo.style.opacity = "0";
-          endVideo.style.opacity = "1";
-
-          try {
-            endVideo.currentTime = 0;
-          } catch {}
-
-          try {
-            await endVideo.play();
-          } catch {}
-
-          // Камни только после появления второго видео
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() =>
-              startStonesAfterSwap(stonesWrap, stones, 1400),
-            );
-          });
         },
         { once: true },
       );
+
+      // Доп. страховка: если ended по какой-то причине не приходит (редко, но бывает),
+      // делаем своп по таймеру (±10%)
+      const safetyMs = Math.max(500, Math.floor(totalMs * 1.1));
+      setTimeout(() => {
+        if (!swapped) doSwap();
+      }, safetyMs);
     }
 
     run();
